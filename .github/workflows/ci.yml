@@ -1,0 +1,93 @@
+name: Build and test
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: nginx 1.31.11
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+
+    env:
+      NGINX_VERSION: '1.31.11'
+      CC: gcc
+      NGX_BUILD_CC: gcc
+      JOBS: 3
+      NGX_BUILD_JOBS: 3
+      TEST_NGINX_SLEEP: '0.006'
+      LUAJIT_PREFIX: ${{ github.workspace }}/work/luajit
+      LUAJIT_LIB: ${{ github.workspace }}/work/luajit/lib
+      LUAJIT_INC: ${{ github.workspace }}/work/luajit/include/luajit-2.1
+      TEST_NGINX_RANDOMIZE: '1'
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ca-certificates cpanminus git wget \
+            libpcre2-dev zlib1g-dev
+
+      - name: Clone build and test dependencies
+        run: |
+          git clone --depth=1 https://github.com/openresty/openresty.git ../openresty
+          git clone --depth=1 https://github.com/openresty/no-pool-nginx.git ../no-pool-nginx
+          git clone --depth=1 https://github.com/openresty/openresty-devel-utils.git
+          git clone --depth=1 https://github.com/openresty/test-nginx.git
+          git clone --depth=1 https://github.com/openresty/ngx_devel_kit.git ../ndk-nginx-module
+          git clone --depth=1 https://github.com/openresty/lua-nginx-module.git ../lua-nginx-module
+          git clone --depth=1 https://github.com/openresty/lua-resty-core.git ../lua-resty-core
+          git clone --depth=1 -b v2.1-agentzh https://github.com/openresty/luajit2.git
+
+      - name: Install Perl test dependencies
+        run: |
+          sudo cpanm --notest --installdeps ./test-nginx
+
+      - name: Download nginx source
+        run: |
+          mkdir -p ~/work
+          wget -q -O "$HOME/work/nginx-$NGINX_VERSION.tar.gz" \
+            "https://nginx.org/download/nginx-$NGINX_VERSION.tar.gz"
+
+      - name: Build LuaJIT
+        run: |
+          make -C luajit2 -j"$JOBS" CCDEBUG=-g Q= PREFIX="$LUAJIT_PREFIX" \
+            CC="$CC" XCFLAGS='-DLUA_USE_APICHECK -DLUA_USE_ASSERT'
+          make -C luajit2 install PREFIX="$LUAJIT_PREFIX"
+
+      - name: Install lua-resty-core
+        run: |
+          make -C ../lua-resty-core install DESTDIR="$LUAJIT_PREFIX" \
+            LUA_LIB_DIR=/share/lua/5.1
+
+      - name: Build nginx
+        run: |
+          export PATH="$PWD/work/nginx/sbin:$PWD/openresty-devel-utils:$PATH"
+          export LD_LIBRARY_PATH="$LUAJIT_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          ngx-build "$NGINX_VERSION" --with-debug \
+            --add-module=../ndk-nginx-module --add-module=../lua-nginx-module
+          nginx -V
+          ldd "$(command -v nginx)" | grep luajit
+
+      - name: Lint tests
+        run: |
+          make lint
+
+      - name: Run tests
+        run: |
+          export PATH="$PWD/work/nginx/sbin:$PWD/openresty-devel-utils:$PATH"
+          export LD_LIBRARY_PATH="$LUAJIT_LIB${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          prove -j"$JOBS" -I. -Itest-nginx/lib -r t
